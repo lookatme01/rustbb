@@ -58,10 +58,10 @@
   <div class="forum-stats"><div><b>{{ f.threads|num }}</b>{{ f.threads|plural(t("thread"), t("threads")) }}</div><div><b>{{ f.posts|num }}</b>{{ f.posts|plural(t("post"), t("posts")) }}</div></div>
   <div class="lastpost">
     {% if f.lastpost %}
-      {{ face(f.lastpost.avatar, f.lastpost.username, f.lastpost.uid, 36) }}
+      {% if f.lastpost.uid %}<a class="lp-face" href="{{ url_user(f.lastpost.uid, f.lastpost.username) }}" tabindex="-1" aria-hidden="true">{{ face(f.lastpost.avatar, f.lastpost.username, f.lastpost.uid, 36) }}</a>{% else %}{{ face(f.lastpost.avatar, f.lastpost.username, f.lastpost.uid, 36) }}{% endif %}
       <div class="lp-text">
         <a class="subject" href="{{ f.lastpost.url }}" title="{{ f.lastpost.subject }}" aria-label="{{ t('Latest: {subject}, by {name}, {date}', subject=f.lastpost.subject, name=f.lastpost.username or t('Guest'), date=f.lastpost.dateline|date('datetime')) }}">{{ f.lastpost.subject }}</a>
-        <span><span class="by">{{ f.lastpost.username or t("Guest") }}</span> · {{ f.lastpost.dateline|date }}</span>
+        <span><span class="by">{% if f.lastpost.uid %}<a href="{{ url_user(f.lastpost.uid, f.lastpost.username) }}" tabindex="-1">{{ f.lastpost.username }}</a>{% else %}{{ f.lastpost.username or t("Guest") }}{% endif %}</span> · {{ f.lastpost.dateline|date }}</span>
       </div>
     {% elif f.password %}<span class="none">{{ t("Password protected") }}</span>
     {% else %}<span class="none">{{ t("No posts yet") }}</span>{% endif %}

@@ -471,6 +471,11 @@ main > .notice.ok { animation: slide-down .35s var(--ease); }
 .lp-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.45; }
 .lastpost .subject { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: var(--w-label); color: var(--ink); }
 .lastpost .by { font-weight: 500; }
+/* The poster's name sits under the subject: its tap area grows downward only, and sits above the
+   subject's padding so a tap on the name opens the profile rather than the thread. (Out of the tab
+   order: the subject link already announces the author.) */
+.forum-row .lp-text .by a { position: relative; z-index: 1; color: inherit; }
+.lastpost .lp-face { display: flex; flex: none; border-radius: 50%; padding: 8px; margin: -8px; }
 .lastpost .none { color: var(--faint); }
 
 /* board totals and who's online */
@@ -1793,6 +1798,7 @@ a.award:hover { background: color-mix(in srgb, var(--tone) 20%, var(--surface));
 .post-name a.name, .post-facts a, .thread-meta a, .lp-text a, .portal-search > a,
 .online-summary a, .kv > :not(.kv-prose) a, .box-sub a, .award-card h3 a,
 :is(.box-head, .card-head, .box-foot, table.grid td, .portal-grid .box-body) a:where(:not(.btn, .btn-ghost, .btn-quiet, .chip, .award, .mycode_mention, .seg a)) { padding: 14px 8px; margin: -14px -8px; }
+.forum-row .lp-text .by a { padding: 2px 8px 14px; margin: -2px -8px -14px; }
 /* Member-written field values (.kv-prose) are sentences: their links and mentions keep their text size. */
 .stat b a, .kv > :not(.kv-prose) a { display: inline-block; min-width: var(--tap); }
 .stat b a { padding-block: 4px; margin-block: -4px; }
