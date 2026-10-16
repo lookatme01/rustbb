@@ -140,12 +140,19 @@ async fn rollback(ctx: Ctx, CsrfForm(f): CsrfForm<RevisionForm>) -> AppResult<Re
     policy.mode = "off".into();
     write_policy(&ctx, f.revision, policy).await?;
     // The optional AI stage is automation too: switch it off with the rules stage.
+    // Under the automod lock, so a verdict being applied right now either lands before the undo
+    // loop below lists it, or sees the feature off and is discarded.
+    let mut tx = ctx.app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(424244)")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO settings (name, value) VALUES ('automod_ai_mode', 'off')
          ON CONFLICT (name) DO UPDATE SET value = 'off'",
     )
-    .execute(&ctx.app.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     ctx.app.invalidate(&["settings"]).await?;
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM automod_actions WHERE status = 'quarantined' ORDER BY id DESC",

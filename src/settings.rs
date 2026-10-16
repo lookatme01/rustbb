@@ -61,7 +61,7 @@ pub static GROUPS: &[SettingGroup] = &[
     SettingGroup {
         name: "automod_ai",
         title: "AI Moderation",
-        description: "Optional model-assisted moderation using Liquid AI d1-ultra. Off by default. Enabling it sends post text to Liquid AI.",
+        description: "Optional model-assisted moderation using Liquid AI d1-ultra. Off by default. Enabling it sends the text of new and edited posts to Liquid AI. Only forums every signed-in member can read are included; staff, password-protected and hidden forums, private messages and posts by staff are never sent.",
     },
     SettingGroup {
         name: "attachments",

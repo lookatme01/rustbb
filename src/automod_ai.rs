@@ -252,10 +252,16 @@ fn paused() -> bool {
 }
 
 type Hook = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
-/// Test seam: runs between the API response and applying the verdict.
-pub fn set_test_hook(h: Option<Hook>) {
-    *HOOK.lock().unwrap() = h;
+static HOOKS: Mutex<Option<HashMap<String, Hook>>> = Mutex::new(None);
+/// Test seam: runs between the API response and applying the verdict. Keyed by API URL so
+/// parallel tests, each with their own mock server, never see each other's hook.
+pub fn set_test_hook(url: &str, h: Option<Hook>) {
+    let mut hooks = HOOKS.lock().unwrap();
+    let map = hooks.get_or_insert_with(HashMap::new);
+    match h {
+        Some(h) => map.insert(url.to_string(), h),
+        None => map.remove(url),
+    };
 }
 
 fn s<E: std::fmt::Display>(e: E) -> String {
@@ -295,6 +301,11 @@ pub async fn run(app: &App) -> anyhow::Result<crate::tasks::Ran> {
             .await?;
     let (mut done, mut failed) = (0, 0);
     for pid in pids {
+        // Re-read per post so switching the feature off stops further calls immediately.
+        let cfg = load_config(app).await?;
+        if !cfg.active() {
+            break;
+        }
         match process(app, &cfg, pid).await {
             Ok(()) => done += 1,
             Err(e) => {
@@ -312,13 +323,34 @@ pub async fn run(app: &App) -> anyhow::Result<crate::tasks::Ran> {
     ))
 }
 
-async fn drop_queue(app: &App, pid: i32) -> Result<(), String> {
-    sqlx::query("DELETE FROM automod_ai_queue WHERE pid = $1")
-        .bind(pid)
-        .execute(&app.db)
-        .await
-        .map_err(s)?;
+/// Drop the queue row only while the post is still the version we judged. An edit in the meantime
+/// re-queued it, and that fresh row must survive to be judged on its own.
+async fn drop_queue(app: &App, pid: i32, rev: i64) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM automod_ai_queue q USING posts p
+         WHERE q.pid = p.pid AND p.pid = $1 AND p.automod_revision = $2",
+    )
+    .bind(pid)
+    .bind(rev)
+    .execute(&app.db)
+    .await
+    .map_err(s)?;
     Ok(())
+}
+
+const REGISTERED_GID: i32 = 2;
+
+/// Only text any signed-in member could already read leaves the server. Password-protected,
+/// inactive, and Registered-hidden forums (staff areas, private groups) stay private.
+fn shareable(cache: &crate::cache::Cache, fid: i32) -> bool {
+    let Some(f) = cache.forum(fid) else {
+        return false;
+    };
+    if !f.active || !f.password.is_empty() {
+        return false;
+    }
+    let p = cache.forum_perms(&[REGISTERED_GID], fid);
+    p.canview && p.canviewthreads && !p.canonlyviewownthreads
 }
 
 type PostRow = (i32, i32, i32, i16, String, String, i64, i32, i16, String);
@@ -335,21 +367,26 @@ pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> 
     .await
     .map_err(s)?;
     let Some((uid, tid, fid, vis, subject, message, rev, firstpost, tvis, closed)) = post else {
-        return drop_queue(app, pid).await;
+        return Ok(()); // deleted: the queue row went with it
     };
     if vis != 1 || tvis != 1 || closed.starts_with("moved|") {
-        return drop_queue(app, pid).await;
+        return drop_queue(app, pid, rev).await;
     }
-    // Skip posts a human already reviewed or the rules stage already acted on.
+    let cache = app.cache();
+    if !shareable(&cache, fid) {
+        return drop_queue(app, pid, rev).await;
+    }
+    // Skip posts already quarantined (by either stage) or restored by a human. A flagged post is
+    // judged again after an edit, because the edit may have made it worse.
     let handled: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM automod_actions WHERE pid = $1 AND status <> 'observed')",
+        "SELECT EXISTS (SELECT 1 FROM automod_actions WHERE pid = $1 AND status IN ('quarantined','undone'))",
     )
     .bind(pid)
     .fetch_one(&app.db)
     .await
     .map_err(s)?;
     if handled {
-        return drop_queue(app, pid).await;
+        return drop_queue(app, pid, rev).await;
     }
     let user: Option<crate::models::User> = sqlx::query_as(&format!(
         "SELECT {} FROM users WHERE uid = $1",
@@ -360,13 +397,12 @@ pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> 
     .await
     .map_err(s)?;
     let Some(user) = user else {
-        return drop_queue(app, pid).await;
+        return drop_queue(app, pid, rev).await;
     };
-    let cache = app.cache();
     let mut groups = user.additionalgroups.clone();
     groups.push(user.usergroup);
     if user.is_system || cache.is_any_moderator(uid, &groups, &cache.group_perms(&groups)) {
-        return drop_queue(app, pid).await;
+        return drop_queue(app, pid, rev).await;
     }
     let trust: i32 = sqlx::query_scalar(
         "SELECT COALESCE((policy->>'new_user_posts')::int, 5) FROM automod_config WHERE id = 1",
@@ -394,26 +430,36 @@ pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> 
         }
         Err(e) => {
             note_failure();
+            // Count the failure against this version of the post only; an edit that re-queued
+            // it meanwhile starts with a clean slate.
             let attempts: Option<i32> = sqlx::query_scalar(
-                "UPDATE automod_ai_queue SET attempts = attempts + 1 WHERE pid = $1 RETURNING attempts",
+                "UPDATE automod_ai_queue q SET attempts = q.attempts + 1 FROM posts p
+                 WHERE q.pid = p.pid AND p.pid = $1 AND p.automod_revision = $2
+                 RETURNING q.attempts",
             )
             .bind(pid)
+            .bind(rev)
             .fetch_optional(&app.db)
             .await
             .map_err(s)?;
-            if attempts.unwrap_or(MAX_ATTEMPTS) >= MAX_ATTEMPTS {
-                drop_queue(app, pid).await?;
+            if attempts.is_some_and(|a| a >= MAX_ATTEMPTS) {
+                drop_queue(app, pid, rev).await?;
             }
             return Err(e);
         }
     };
-    let hook = HOOK.lock().unwrap().as_ref().map(|h| h());
+    let hook = HOOKS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&cfg.url))
+        .map(|h| h());
     if let Some(fut) = hook {
         fut.await;
     }
     let decision = decide(&probs, cfg, trusted);
     let (class, p, wants_quarantine) = match decision {
-        Decision::None => return drop_queue(app, pid).await,
+        Decision::None => return drop_queue(app, pid, rev).await,
         Decision::Quarantine(c, p) => (c, p, true),
         Decision::Flag(c, p) => (c, p, false),
     };
@@ -424,6 +470,17 @@ pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> 
         .execute(&mut *tx)
         .await
         .map_err(s)?;
+    // The admin may have switched the feature off (or rolled it back) while we waited on the
+    // model. Rollback flips the setting under this same lock, so what we read here is current.
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, value FROM settings WHERE name LIKE 'automod\\_ai\\_%'")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(s)?;
+    let cfg = &AiConfig::from_settings(&Settings::from_rows(rows));
+    if !cfg.active() {
+        return Ok(());
+    }
     let thread: Option<(i16, i32)> =
         sqlx::query_as("SELECT visible, firstpost FROM threads WHERE tid = $1 FOR UPDATE")
             .bind(tid)
@@ -460,6 +517,27 @@ pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> 
         (_, true) => ("quarantined", format!("AI: {} {pct}", class.label())),
         (_, false) => ("flagged", format!("AI: {} {pct}", class.label())),
     };
+    // Another node or a manual run may have judged this very version of the post already; a flag
+    // or observation leaves the revision untouched, so check for one explicitly.
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM automod_actions
+         WHERE pid = $1 AND source = 'ai' AND status = $2 AND post_revision = $3)",
+    )
+    .bind(pid)
+    .bind(status)
+    .bind(rev)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(s)?;
+    if duplicate {
+        sqlx::query("DELETE FROM automod_ai_queue WHERE pid = $1")
+            .bind(pid)
+            .execute(&mut *tx)
+            .await
+            .map_err(s)?;
+        tx.commit().await.map_err(s)?;
+        return Ok(());
+    }
     if status == "quarantined" {
         ops::automod_visibility(&mut tx, pid, tid, first, 0)
             .await

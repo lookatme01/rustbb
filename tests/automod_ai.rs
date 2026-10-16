@@ -290,21 +290,24 @@ async fn edit_during_call_discards_result_and_reevaluates() {
         .unwrap();
     let cfg = rbb::automod_ai::AiConfig::from_settings(&rbb::settings::Settings::from_rows(rows));
     // Simulate the race: the post is edited after the model was asked but before the verdict is applied.
-    rbb::automod_ai::set_test_hook(Some(Box::new({
-        let db = t.app.db.clone();
-        move || {
-            let db = db.clone();
-            Box::pin(async move {
-                sqlx::query("UPDATE posts SET message = 'edited text' WHERE pid = $1")
-                    .bind(reply)
-                    .execute(&db)
-                    .await
-                    .unwrap();
-            })
-        }
-    })));
+    rbb::automod_ai::set_test_hook(
+        &url,
+        Some(Box::new({
+            let db = t.app.db.clone();
+            move || {
+                let db = db.clone();
+                Box::pin(async move {
+                    sqlx::query("UPDATE posts SET message = 'edited text' WHERE pid = $1")
+                        .bind(reply)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                })
+            }
+        })),
+    );
     rbb::automod_ai::process(&t.app, &cfg, reply).await.unwrap();
-    rbb::automod_ai::set_test_hook(None);
+    rbb::automod_ai::set_test_hook(&url, None);
     assert_eq!(
         vis(&t.app, reply).await,
         1,
@@ -372,4 +375,145 @@ async fn rollback_restores_ai_quarantines_and_switches_ai_off() {
             .await
             .unwrap();
     assert_eq!(mode, "off");
+}
+
+async fn live_config(app: &App) -> rbb::automod_ai::AiConfig {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT name,value FROM settings")
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+    rbb::automod_ai::AiConfig::from_settings(&rbb::settings::Settings::from_rows(rows))
+}
+async fn queued(app: &App, pid: i32) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM automod_ai_queue WHERE pid=$1")
+        .bind(pid)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+fn hook(
+    db: sqlx::PgPool,
+    sql: &'static str,
+    arg: Option<i32>,
+) -> Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>
+{
+    Box::new(move || {
+        let db = db.clone();
+        Box::pin(async move {
+            let q = sqlx::query(sql);
+            let q = if let Some(a) = arg { q.bind(a) } else { q };
+            q.execute(&db).await.unwrap();
+        })
+    })
+}
+
+#[tokio::test]
+async fn edit_during_a_no_action_call_keeps_the_requeue() {
+    let t = test_app!();
+    let (url, _m) = start(body(0.0, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    let u = member(&t.app, "sneaky", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "perfectly nice").await;
+    let cfg = live_config(&t.app).await;
+    // The clean text is judged fine while the author swaps in spam.
+    rbb::automod_ai::set_test_hook(
+        &url,
+        Some(hook(
+            t.app.db.clone(),
+            "UPDATE posts SET message = 'buy cheap pills' WHERE pid = $1",
+            Some(reply),
+        )),
+    );
+    rbb::automod_ai::process(&t.app, &cfg, reply).await.unwrap();
+    rbb::automod_ai::set_test_hook(&url, None);
+    assert_eq!(
+        queued(&t.app, reply).await,
+        1,
+        "the edit must be judged too"
+    );
+}
+
+#[tokio::test]
+async fn switching_off_during_a_call_discards_the_verdict() {
+    let t = test_app!();
+    let (url, _m) = start(body(0.99, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    let u = member(&t.app, "unlucky2", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "buy pills").await;
+    let cfg = live_config(&t.app).await;
+    rbb::automod_ai::set_test_hook(
+        &url,
+        Some(hook(
+            t.app.db.clone(),
+            "UPDATE settings SET value = 'off' WHERE name = 'automod_ai_mode' AND $1 > 0",
+            Some(1),
+        )),
+    );
+    rbb::automod_ai::process(&t.app, &cfg, reply).await.unwrap();
+    rbb::automod_ai::set_test_hook(&url, None);
+    assert_eq!(vis(&t.app, reply).await, 1, "off means off, even mid-run");
+    assert!(status(&t.app, reply).await.is_none());
+}
+
+#[tokio::test]
+async fn a_flagged_post_is_judged_again_after_an_edit() {
+    let t = test_app!();
+    let (url, mock) = start(body(0.93, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    let u = member(&t.app, "escalator", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "check my site").await;
+    run(&t.app).await.unwrap();
+    assert_eq!(status(&t.app, reply).await.as_deref(), Some("flagged"));
+    *mock.reply.lock().unwrap() = (200, body(0.995, 0.0, 0.0));
+    sqlx::query("UPDATE posts SET message = 'BUY NOW cheap pills' WHERE pid = $1")
+        .bind(reply)
+        .execute(&t.app.db)
+        .await
+        .unwrap();
+    run(&t.app).await.unwrap();
+    assert_eq!(vis(&t.app, reply).await, 0);
+    assert_eq!(status(&t.app, reply).await.as_deref(), Some("quarantined"));
+}
+
+#[tokio::test]
+async fn the_same_post_version_is_never_flagged_twice() {
+    let t = test_app!();
+    let (url, _m) = start(body(0.93, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    let u = member(&t.app, "twice", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "check my site").await;
+    run(&t.app).await.unwrap();
+    // Another node (or a manual run) picks up the same row for the same version of the post.
+    sqlx::query("INSERT INTO automod_ai_queue (pid,queued_at) VALUES ($1,$2)")
+        .bind(reply)
+        .bind(now())
+        .execute(&t.app.db)
+        .await
+        .unwrap();
+    run(&t.app).await.unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM automod_actions WHERE pid=$1 AND source='ai'")
+            .bind(reply)
+            .fetch_one(&t.app.db)
+            .await
+            .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn posts_in_forums_members_cannot_read_are_never_sent_out() {
+    let t = test_app!();
+    let (url, mock) = start(body(0.99, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    sqlx::query("INSERT INTO forumpermissions (fid, gid, perms) VALUES (3, 2, '{\"canview\":false}') ON CONFLICT (fid, gid) DO UPDATE SET perms = EXCLUDED.perms")
+        .execute(&t.app.db)
+        .await
+        .unwrap();
+    t.app.invalidate(&["forums", "forumperms"]).await.unwrap();
+    let u = member(&t.app, "insider", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "staff-only chatter").await;
+    run(&t.app).await.unwrap();
+    assert_eq!(*mock.calls.lock().unwrap(), 0, "private text stays private");
+    assert_eq!(vis(&t.app, reply).await, 1);
+    assert_eq!(queued(&t.app, reply).await, 0);
 }
