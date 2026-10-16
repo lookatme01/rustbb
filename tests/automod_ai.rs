@@ -331,3 +331,45 @@ async fn daily_cap_stops_calls() {
     run(&t.app).await.unwrap();
     assert_eq!(*mock.calls.lock().unwrap(), 1);
 }
+
+#[tokio::test]
+async fn rollback_restores_ai_quarantines_and_switches_ai_off() {
+    let t = test_app!();
+    let (url, _m) = start(body(0.99, 0.0, 0.0)).await;
+    enable(&t.app, &url, "live").await;
+    let u = member(&t.app, "rolled", 0).await;
+    let (_, _, reply) = thread(&t.app, u, "spam spam").await;
+    rbb::ops::rebuild_all_counters(&t.app).await.unwrap();
+    run(&t.app).await.unwrap();
+    assert_eq!(vis(&t.app, reply).await, 0);
+    let c = t.login_as(1).await;
+    sqlx::query("UPDATE logins SET acp_verified = $1 WHERE uid = 1")
+        .bind(now())
+        .execute(&t.app.db)
+        .await
+        .unwrap();
+    let page = c.get("/admin/automod").await;
+    assert!(
+        page.body.contains("AI moderation"),
+        "page mentions the AI stage"
+    );
+    assert!(
+        page.body.contains("AI: spam"),
+        "decision list shows the AI reason"
+    );
+    let rev: i64 = sqlx::query_scalar("SELECT revision FROM automod_config WHERE id=1")
+        .fetch_one(&t.app.db)
+        .await
+        .unwrap();
+    let r = c
+        .post_form("/admin/automod/rollback", &[("revision", &rev.to_string())])
+        .await;
+    assert!(r.status.is_redirection(), "{}", r.status);
+    assert_eq!(vis(&t.app, reply).await, 1);
+    let mode: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE name='automod_ai_mode'")
+            .fetch_one(&t.app.db)
+            .await
+            .unwrap();
+    assert_eq!(mode, "off");
+}

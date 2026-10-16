@@ -39,7 +39,21 @@ async fn index(ctx: Ctx) -> AppResult<Response> {
         sqlx::query_scalar("SELECT COUNT(*) FROM automod_actions WHERE status = 'quarantined'")
             .fetch_one(&ctx.app.db)
             .await?;
-    crate::admin::page(&ctx,"admin/automod.html","content","Automated moderation",minijinja::context! {policy=>policy, revision=>revision, phrases=>policy.phrases.join("\n"), list=>list.into_iter().map(|x|x.0).collect::<Vec<_>>(), history=>history.into_iter().map(|x|x.0).collect::<Vec<_>>(), queued=>queued, pending=>pending}).await
+    let ai_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, value FROM settings WHERE name LIKE 'automod\\_ai\\_%'")
+            .fetch_all(&ctx.app.db)
+            .await?;
+    let ai =
+        crate::automod_ai::AiConfig::from_settings(&crate::settings::Settings::from_rows(ai_rows));
+    let ai_calls: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT calls FROM automod_ai_usage WHERE day = CURRENT_DATE), 0)",
+    )
+    .fetch_one(&ctx.app.db)
+    .await?;
+    let ai_queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM automod_ai_queue")
+        .fetch_one(&ctx.app.db)
+        .await?;
+    crate::admin::page(&ctx,"admin/automod.html","content","Automated moderation",minijinja::context! {policy=>policy, revision=>revision, phrases=>policy.phrases.join("\n"), list=>list.into_iter().map(|x|x.0).collect::<Vec<_>>(), history=>history.into_iter().map(|x|x.0).collect::<Vec<_>>(), queued=>queued, pending=>pending, ai_active=>ai.active(), ai_mode=>format!("{:?}", ai.mode).to_lowercase(), ai_key_set=>!ai.key.is_empty(), ai_error=>ai.validate().err(), ai_calls=>ai_calls, ai_cap=>ai.daily_cap, ai_queued=>ai_queued}).await
 }
 #[derive(Deserialize)]
 struct PolicyForm {
@@ -125,6 +139,14 @@ async fn rollback(ctx: Ctx, CsrfForm(f): CsrfForm<RevisionForm>) -> AppResult<Re
     let mut policy: Policy = serde_json::from_value(value).map_err(anyhow::Error::from)?;
     policy.mode = "off".into();
     write_policy(&ctx, f.revision, policy).await?;
+    // The optional AI stage is automation too: switch it off with the rules stage.
+    sqlx::query(
+        "INSERT INTO settings (name, value) VALUES ('automod_ai_mode', 'off')
+         ON CONFLICT (name) DO UPDATE SET value = 'off'",
+    )
+    .execute(&ctx.app.db)
+    .await?;
+    ctx.app.invalidate(&["settings"]).await?;
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM automod_actions WHERE status = 'quarantined' ORDER BY id DESC",
     )
