@@ -1,8 +1,18 @@
 //! Optional model-assisted moderation (Liquid AI d1-ultra). Off by default; it does nothing
 //! unless an admin switches it on and supplies a key.
 use crate::settings::Settings;
+use crate::{app::App, ops, util::now};
 use serde::Deserialize;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiMode {
@@ -220,6 +230,311 @@ pub async fn classify(cfg: &AiConfig, subject: &str, message: &str) -> Result<Pr
         return Err(format!("HTTP {status}"));
     }
     parse_response(&text)
+}
+
+const MAX_ATTEMPTS: i32 = 3;
+const BREAKER_FAILURES: u32 = 3;
+const BREAKER_PAUSE_SECS: i64 = 300;
+static FAILURES: AtomicU32 = AtomicU32::new(0);
+static PAUSED_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+pub fn reset_breaker() {
+    FAILURES.store(0, Ordering::SeqCst);
+    PAUSED_UNTIL.store(0, Ordering::SeqCst);
+}
+fn note_failure() {
+    if FAILURES.fetch_add(1, Ordering::SeqCst) + 1 >= BREAKER_FAILURES {
+        PAUSED_UNTIL.store(now() + BREAKER_PAUSE_SECS, Ordering::SeqCst);
+    }
+}
+fn paused() -> bool {
+    now() < PAUSED_UNTIL.load(Ordering::SeqCst)
+}
+
+type Hook = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+/// Test seam: runs between the API response and applying the verdict.
+pub fn set_test_hook(h: Option<Hook>) {
+    *HOOK.lock().unwrap() = h;
+}
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+async fn load_config(app: &App) -> anyhow::Result<AiConfig> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, value FROM settings WHERE name LIKE 'automod\\_ai\\_%'")
+            .fetch_all(&app.db)
+            .await?;
+    Ok(AiConfig::from_settings(&Settings::from_rows(rows)))
+}
+
+pub async fn run(app: &App) -> anyhow::Result<crate::tasks::Ran> {
+    let cfg = load_config(app).await?;
+    if !cfg.active() {
+        // Same contract as the rules stage: an inactive stage drains its queue without evaluating.
+        let n = sqlx::query("DELETE FROM automod_ai_queue")
+            .execute(&app.db)
+            .await?
+            .rows_affected();
+        return Ok(crate::tasks::Ran::new(
+            n > 0,
+            format!("AI moderation inactive; dropped {n} queued posts"),
+        ));
+    }
+    if paused() {
+        return Ok(crate::tasks::Ran::new(
+            false,
+            "AI moderation paused after repeated errors",
+        ));
+    }
+    let pids: Vec<i32> =
+        sqlx::query_scalar("SELECT pid FROM automod_ai_queue ORDER BY queued_at, pid LIMIT 25")
+            .fetch_all(&app.db)
+            .await?;
+    let (mut done, mut failed) = (0, 0);
+    for pid in pids {
+        match process(app, &cfg, pid).await {
+            Ok(()) => done += 1,
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(pid, "AI moderation: {e}");
+                if paused() || e.starts_with("daily cap") {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(crate::tasks::Ran::new(
+        done + failed > 0,
+        format!("AI moderation evaluated {done} posts; {failed} failed"),
+    ))
+}
+
+async fn drop_queue(app: &App, pid: i32) -> Result<(), String> {
+    sqlx::query("DELETE FROM automod_ai_queue WHERE pid = $1")
+        .bind(pid)
+        .execute(&app.db)
+        .await
+        .map_err(s)?;
+    Ok(())
+}
+
+type PostRow = (i32, i32, i32, i16, String, String, i64, i32, i16, String);
+
+/// Evaluate one queued post. `Err` means "try again later"; every `Ok` path is final or deliberate.
+pub async fn process(app: &App, cfg: &AiConfig, pid: i32) -> Result<(), String> {
+    // 1. Read without holding any locks.
+    let post: Option<PostRow> = sqlx::query_as(
+        "SELECT p.uid, p.tid, p.fid, p.visible, p.subject, p.message, p.automod_revision, t.firstpost, t.visible, t.closed
+         FROM posts p JOIN threads t ON t.tid = p.tid WHERE p.pid = $1",
+    )
+    .bind(pid)
+    .fetch_optional(&app.db)
+    .await
+    .map_err(s)?;
+    let Some((uid, tid, fid, vis, subject, message, rev, firstpost, tvis, closed)) = post else {
+        return drop_queue(app, pid).await;
+    };
+    if vis != 1 || tvis != 1 || closed.starts_with("moved|") {
+        return drop_queue(app, pid).await;
+    }
+    // Skip posts a human already reviewed or the rules stage already acted on.
+    let handled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM automod_actions WHERE pid = $1 AND status <> 'observed')",
+    )
+    .bind(pid)
+    .fetch_one(&app.db)
+    .await
+    .map_err(s)?;
+    if handled {
+        return drop_queue(app, pid).await;
+    }
+    let user: Option<crate::models::User> = sqlx::query_as(&format!(
+        "SELECT {} FROM users WHERE uid = $1",
+        crate::models::USER_COLUMNS
+    ))
+    .bind(uid)
+    .fetch_optional(&app.db)
+    .await
+    .map_err(s)?;
+    let Some(user) = user else {
+        return drop_queue(app, pid).await;
+    };
+    let cache = app.cache();
+    let mut groups = user.additionalgroups.clone();
+    groups.push(user.usergroup);
+    if user.is_system || cache.is_any_moderator(uid, &groups, &cache.group_perms(&groups)) {
+        return drop_queue(app, pid).await;
+    }
+    let trust: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((policy->>'new_user_posts')::int, 5) FROM automod_config WHERE id = 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .map_err(s)?;
+    let trusted = user.postnum >= trust;
+
+    // 2. Respect the daily cap, then call the model with no transaction open.
+    let calls: i32 = sqlx::query_scalar(
+        "INSERT INTO automod_ai_usage (day, calls) VALUES (CURRENT_DATE, 1)
+         ON CONFLICT (day) DO UPDATE SET calls = automod_ai_usage.calls + 1 RETURNING calls",
+    )
+    .fetch_one(&app.db)
+    .await
+    .map_err(s)?;
+    if i64::from(calls) > cfg.daily_cap {
+        return Err("daily cap reached".into());
+    }
+    let probs = match classify(cfg, &subject, &message).await {
+        Ok(p) => {
+            FAILURES.store(0, Ordering::SeqCst);
+            p
+        }
+        Err(e) => {
+            note_failure();
+            let attempts: Option<i32> = sqlx::query_scalar(
+                "UPDATE automod_ai_queue SET attempts = attempts + 1 WHERE pid = $1 RETURNING attempts",
+            )
+            .bind(pid)
+            .fetch_optional(&app.db)
+            .await
+            .map_err(s)?;
+            if attempts.unwrap_or(MAX_ATTEMPTS) >= MAX_ATTEMPTS {
+                drop_queue(app, pid).await?;
+            }
+            return Err(e);
+        }
+    };
+    let hook = HOOK.lock().unwrap().as_ref().map(|h| h());
+    if let Some(fut) = hook {
+        fut.await;
+    }
+    let decision = decide(&probs, cfg, trusted);
+    let (class, p, wants_quarantine) = match decision {
+        Decision::None => return drop_queue(app, pid).await,
+        Decision::Quarantine(c, p) => (c, p, true),
+        Decision::Flag(c, p) => (c, p, false),
+    };
+
+    // 3. Re-lock and apply only if nothing changed since the read.
+    let mut tx = app.db.begin().await.map_err(s)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(424244)")
+        .execute(&mut *tx)
+        .await
+        .map_err(s)?;
+    let thread: Option<(i16, i32)> =
+        sqlx::query_as("SELECT visible, firstpost FROM threads WHERE tid = $1 FOR UPDATE")
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(s)?;
+    let now_post: Option<(i16, i64, i32)> = sqlx::query_as(
+        "SELECT visible, automod_revision, tid FROM posts WHERE pid = $1 FOR UPDATE",
+    )
+    .bind(pid)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(s)?;
+    if thread != Some((1, firstpost)) || now_post != Some((1, rev, tid)) {
+        // Edited, moved or moderated while we waited: discard the verdict. An edit re-queues the
+        // post, so it is evaluated again from scratch; the queue row is left alone.
+        return Ok(());
+    }
+    let system: i32 = sqlx::query_scalar("SELECT uid FROM users WHERE is_system")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(s)?;
+    let first = firstpost == pid;
+    let pct = format!("{:.1}%", p * 100.0);
+    let (status, reason) = match (cfg.mode, wants_quarantine) {
+        (AiMode::Observe, true) => (
+            "observed",
+            format!("AI (observe): would quarantine as {} {pct}", class.label()),
+        ),
+        (AiMode::Observe, false) => (
+            "observed",
+            format!("AI (observe): would flag as {} {pct}", class.label()),
+        ),
+        (_, true) => ("quarantined", format!("AI: {} {pct}", class.label())),
+        (_, false) => ("flagged", format!("AI: {} {pct}", class.label())),
+    };
+    if status == "quarantined" {
+        ops::automod_visibility(&mut tx, pid, tid, first, 0)
+            .await
+            .map_err(s)?;
+    }
+    if status == "flagged" {
+        // One open report per post (unique index); a report already open is left alone.
+        sqlx::query(
+            "INSERT INTO reportedcontent (id, id2, id3, uid, reasonid, reason, type, reports, reporters, dateline, lastreport)
+             VALUES ($1,$2,$3,$4,0,$5,'post',1,ARRAY[$4],$6,$6) ON CONFLICT (type, id) WHERE reportstatus = 0 DO NOTHING",
+        )
+        .bind(pid)
+        .bind(tid)
+        .bind(fid)
+        .bind(system)
+        .bind(&reason)
+        .bind(now())
+        .execute(&mut *tx)
+        .await
+        .map_err(s)?;
+    }
+    let post_rev: i64 = sqlx::query_scalar("SELECT automod_revision FROM posts WHERE pid = $1")
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(s)?;
+    let thread_rev: i64 = sqlx::query_scalar("SELECT automod_revision FROM threads WHERE tid = $1")
+        .bind(tid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(s)?;
+    let policy_rev: i64 = sqlx::query_scalar("SELECT revision FROM automod_config WHERE id = 1")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(s)?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO automod_actions (pid,tid,fid,uid,dateline,policy_revision,reasons,status,post_revision,thread_revision,is_first,source)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'ai') RETURNING id",
+    )
+    .bind(pid)
+    .bind(tid)
+    .bind(fid)
+    .bind(system)
+    .bind(now())
+    .bind(policy_rev)
+    .bind(serde_json::json!([reason]))
+    .bind(status)
+    .bind(post_rev)
+    .bind(thread_rev)
+    .bind(first)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(s)?;
+    sqlx::query(
+        "INSERT INTO moderatorlog (uid, dateline, fid, tid, pid, action, data) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(system)
+    .bind(now())
+    .bind(fid)
+    .bind(tid)
+    .bind(pid)
+    .bind(format!("System AI moderation: {status}"))
+    .bind(serde_json::json!({"action_id": id, "reason": reason, "model": cfg.model}))
+    .execute(&mut *tx)
+    .await
+    .map_err(s)?;
+    sqlx::query("DELETE FROM automod_ai_queue WHERE pid = $1")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await
+        .map_err(s)?;
+    tx.commit().await.map_err(s)?;
+    app.mod_counts.invalidate_all();
+    app.content_changed();
+    Ok(())
 }
 
 #[cfg(test)]

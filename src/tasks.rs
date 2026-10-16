@@ -341,6 +341,7 @@ async fn execute(app: &App, key: &str) -> anyhow::Result<Ran> {
             Ran::new(n > 0, format!("purged {n} old soft-deleted threads"))
         }
         "automoderation" => crate::automod::run(app).await?,
+        "automod_ai" => crate::automod_ai::run(app).await?,
         "systemautoclose" => crate::system::autoclose(app).await?,
         "privacy" => crate::privacy::run(app).await?,
         "delayedmoderation" => crate::routes::moderation::run_delayed(app).await?,
