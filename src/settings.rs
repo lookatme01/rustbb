@@ -59,6 +59,11 @@ pub static GROUPS: &[SettingGroup] = &[
         description: "Message length, flood control, editing, polls.",
     },
     SettingGroup {
+        name: "automod_ai",
+        title: "AI Moderation",
+        description: "Optional model-assisted moderation using Liquid AI d1-ultra. Off by default. Enabling it sends post text to Liquid AI.",
+    },
+    SettingGroup {
         name: "attachments",
         title: "Attachment settings",
         description: "Uploads and thumbnails.",
@@ -1283,6 +1288,102 @@ pub static DEFS: &[SettingDef] = &[
     s!("mail", "smtp_user", "SMTP Username", "", "text", ""),
     s!("mail", "smtp_pass", "SMTP Password", "", "password", ""),
     s!(
+        "automod_ai",
+        "automod_ai_mode",
+        "Mode",
+        "Off does nothing. Observe records what it would do. Live flags and quarantines as System.",
+        "select:off=Off,observe=Observe only,live=Live",
+        "off"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_key",
+        "Liquid API key",
+        "Starts with liquid_. Stored like the SMTP password and never shown again.",
+        "password",
+        ""
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_model",
+        "Model id",
+        "",
+        "text",
+        "d1-ultra"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_url",
+        "API URL",
+        "",
+        "text",
+        "https://api.liquid.ai/decisions/v1/systemone"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_spam_quarantine",
+        "Spam: quarantine at (%)",
+        "",
+        "numeric",
+        "98"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_spam_flag",
+        "Spam: flag at (%)",
+        "",
+        "numeric",
+        "90"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_abusive_quarantine",
+        "Abusive: quarantine at (%)",
+        "",
+        "numeric",
+        "99"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_abusive_flag",
+        "Abusive: flag at (%)",
+        "",
+        "numeric",
+        "85"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_severe_quarantine",
+        "Severe: quarantine at (%)",
+        "",
+        "numeric",
+        "95"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_severe_flag",
+        "Severe: flag at (%)",
+        "",
+        "numeric",
+        "60"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_daily_cap",
+        "Daily call cap",
+        "Maximum model calls per day.",
+        "numeric",
+        "2000"
+    ),
+    s!(
+        "automod_ai",
+        "automod_ai_max_chars",
+        "Max characters sent per post",
+        "",
+        "numeric",
+        "4000"
+    ),
+    s!(
         "mail",
         "secure_smtp",
         "SMTP Encryption",
@@ -1658,7 +1759,11 @@ impl Settings {
             .filter(|(k, _)| {
                 !matches!(
                     k.as_str(),
-                    "smtp_pass" | "smtp_user" | "imageproxy_key" | "imageproxy_builtin_key"
+                    "smtp_pass"
+                        | "smtp_user"
+                        | "imageproxy_key"
+                        | "imageproxy_builtin_key"
+                        | "automod_ai_key"
                 )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
