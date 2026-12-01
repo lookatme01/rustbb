@@ -203,7 +203,7 @@ pub async fn seed(db: &PgPool, users: i64, threads: i64, posts: i64) -> anyhow::
 
     println!("rebuilding post indexes…");
     for sql in [
-        "CREATE INDEX posts_tid_dateline ON posts (tid, dateline, pid)",
+        "CREATE INDEX posts_tid_dateline ON posts (tid, dateline, pid) INCLUDE (visible, uid)",
         "CREATE INDEX posts_uid_dateline ON posts (uid, dateline DESC)",
         "CREATE INDEX posts_fid_dateline ON posts (fid, dateline DESC)",
         "CREATE INDEX posts_dateline ON posts (dateline DESC)",

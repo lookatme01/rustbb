@@ -371,9 +371,12 @@ pub async fn showthread(
     } else {
         ("dateline, pid", ppp, offset)
     };
+    // Skip with an index-only walk of posts_tid_dateline, then read just this page's rows.
     let mut posts: Vec<Post> = sqlx::query_as(&format!(
-        "SELECT {POST_COLUMNS} FROM posts WHERE tid = $1 AND (visible = ANY($2) OR ($5 AND visible = 0 AND uid = $6))
-         ORDER BY {order_sql} LIMIT $3 OFFSET $4"
+        "SELECT {POST_COLUMNS} FROM posts WHERE pid IN (
+             SELECT pid FROM posts WHERE tid = $1 AND (visible = ANY($2) OR ($5 AND visible = 0 AND uid = $6))
+             ORDER BY {order_sql} LIMIT $3 OFFSET $4)
+         ORDER BY {order_sql}"
     ))
     .bind(tid)
     .bind(&states)

@@ -112,7 +112,7 @@ pub async fn thread(
         util::clamp_page(q.page),
         &format!("/archive/thread/{tid}?page={{page}}"),
     );
-    let posts: Vec<Post> = sqlx::query_as(&format!("SELECT {POST_COLUMNS} FROM posts WHERE tid = $1 AND visible = 1 ORDER BY dateline, pid LIMIT $2 OFFSET $3"))
+    let posts: Vec<Post> = sqlx::query_as(&format!("SELECT {POST_COLUMNS} FROM posts WHERE pid IN (SELECT pid FROM posts WHERE tid = $1 AND visible = 1 ORDER BY dateline, pid LIMIT $2 OFFSET $3) ORDER BY dateline, pid"))
         .bind(tid)
         .bind(per)
         .bind((pg.page - 1) * per)

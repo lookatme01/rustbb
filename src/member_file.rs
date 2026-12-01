@@ -88,7 +88,9 @@ pub struct Facts {
     pub appeal: bool,
     pub mail_failing: bool,
     pub passkeys: i64,
-    pub shared_ip: i64,
+    /// Whether any other account shares an IP; only `load` counts them, since the batched
+    /// thread-page lookup would otherwise scan every account behind a shared address per poster.
+    pub shares_ip: bool,
     pub shared_banned: i64,
     pub open_reports: i64,
 }
@@ -100,7 +102,7 @@ const FACTS_SQL: &str = "SELECT u.uid, u.usergroup, u.regdate, u.moderateposts, 
         EXISTS (SELECT 1 FROM ban_appeals ap WHERE ap.uid = u.uid AND ap.status = 0) AS appeal,
         EXISTS (SELECT 1 FROM mailqueue m WHERE lower(m.mailto) = lower(u.email) AND m.attempts > 0) AS mail_failing,
         (SELECT COUNT(*) FROM passkeys p WHERE p.uid = u.uid) AS passkeys,
-        (SELECT COUNT(*) FROM users o WHERE o.uid <> u.uid AND (o.lastip = u.lastip OR o.regip = u.lastip OR o.lastip = u.regip OR o.regip = u.regip)) AS shared_ip,
+        EXISTS (SELECT 1 FROM users o WHERE o.uid <> u.uid AND (o.lastip = u.lastip OR o.regip = u.lastip OR o.lastip = u.regip OR o.regip = u.regip)) AS shares_ip,
         (SELECT COUNT(*) FROM users o JOIN banned ob ON ob.uid = o.uid WHERE o.uid <> u.uid AND (o.lastip = u.lastip OR o.regip = u.lastip OR o.lastip = u.regip OR o.regip = u.regip)) AS shared_banned,
         (SELECT COUNT(*) FROM reportedcontent r LEFT JOIN posts rp ON r.type = 'post' AND rp.pid = r.id
           WHERE r.reportstatus = 0 AND (rp.uid = u.uid OR (r.type <> 'post' AND r.id2 = u.uid))) AS open_reports
@@ -244,7 +246,7 @@ pub fn flags(f: &Facts, view: View, t: i64, maxwarn: i64, role: Option<&str>) ->
     if t - f.regdate < 7 * 86_400 {
         add("new", Level::Grey, "New".into());
     }
-    if view.ip && f.shared_banned == 0 && f.shared_ip > 0 {
+    if view.ip && f.shared_banned == 0 && f.shares_ip {
         add("ip", Level::Grey, "Shares an IP".into());
     }
     if view.admin {
@@ -454,7 +456,16 @@ pub async fn load(ctx: &Ctx, u: &User, view: View) -> AppResult<MemberFile> {
     };
     if !others.is_empty() {
         let banned = others.iter().filter(|o| o.banned).count();
-        let n = f.shared_ip.max(others.len() as i64);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users o
+             WHERE o.uid <> $1 AND (o.lastip = $2::inet OR o.regip = $2::inet OR o.lastip = $3::inet OR o.regip = $3::inet)",
+        )
+        .bind(u.uid)
+        .bind(non_empty(&u.lastip))
+        .bind(non_empty(&u.regip))
+        .fetch_one(db)
+        .await?;
+        let n = n.max(others.len() as i64);
         sig(
             "identity",
             if banned > 0 { Level::Red } else { Level::Grey },
@@ -890,7 +901,7 @@ mod tests {
             passkeys: 2,
             invisible: true,
             shared_banned: 1,
-            shared_ip: 1,
+            shares_ip: true,
             ..Default::default()
         };
         let modv = View {
@@ -908,7 +919,7 @@ mod tests {
     #[test]
     fn sharing_an_ip_with_a_banned_account_is_orange_otherwise_grey() {
         let banned = Facts {
-            shared_ip: 2,
+            shares_ip: true,
             shared_banned: 1,
             ..Default::default()
         };
@@ -917,7 +928,7 @@ mod tests {
             Level::Orange
         );
         let plain = Facts {
-            shared_ip: 2,
+            shares_ip: true,
             ..Default::default()
         };
         assert_eq!(

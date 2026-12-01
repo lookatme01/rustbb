@@ -298,9 +298,11 @@ pub async fn thread(ctx: Ctx, Path(tid): Path<i32>, Query(q): Query<PageQ>) -> A
     // Keyset: continue after (dateline, pid) along posts_tid_dateline.
     let after = cursor(&q.after, 2)?;
     let posts: Vec<Post> = sqlx::query_as(&format!(
-        "SELECT {POST_COLUMNS} FROM posts WHERE tid = $1 AND visible = ANY($2)
-           AND ($5 OR (dateline, pid) > ($6, $7))
-         ORDER BY dateline, pid LIMIT $3 OFFSET $4"
+        "SELECT {POST_COLUMNS} FROM posts WHERE pid IN (
+             SELECT pid FROM posts WHERE tid = $1 AND visible = ANY($2)
+               AND ($5 OR (dateline, pid) > ($6, $7))
+             ORDER BY dateline, pid LIMIT $3 OFFSET $4)
+         ORDER BY dateline, pid"
     ))
     .bind(tid)
     .bind(&states)
