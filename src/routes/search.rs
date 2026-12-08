@@ -258,14 +258,25 @@ pub async fn run_search(ctx: &Ctx, p: &SearchParams) -> AppResult<Response> {
             .await
             .map_err(|_| AppError::user("Search is temporarily unavailable."))?;
         let mut tx = ctx.app.db.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
+        // Optional filters and skewed keywords need a plan for these bind values even
+        // after SQLx has reused the prepared statement enough to consider a generic plan.
+        sqlx::query("SELECT set_config('statement_timeout', '5s', true), set_config('plan_cache_mode', 'force_custom_plan', true)")
             .execute(&mut *tx)
             .await?;
         let words: Vec<String> = words.into_iter().take(10).collect();
+        // PostgreSQL's trigram operator class supports ILIKE, but not ILIKE ALL.
+        let subject_filter = if words.is_empty() {
+            "cardinality($5::text[]) = 0".to_string()
+        } else {
+            (1..=words.len())
+                .map(|i| format!("t.subject ILIKE ($5::text[])[{i}]"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
         let res: Result<Vec<i32>, sqlx::Error> = sqlx::query_scalar(&format!(
             "SELECT t.tid FROM threads t WHERE (t.fid = ANY($1) OR (t.fid = ANY($2) AND t.uid = $3)) AND t.visible = ANY($4)
                AND t.closed NOT LIKE 'moved|%'
-               AND (cardinality($5::text[]) = 0 OR t.subject ILIKE ALL($5))
+               AND ({subject_filter})
                AND (cardinality($6::int[]) = 0 OR t.uid = ANY($6))
                AND ($7 = 0 OR ($8 AND t.lastpost >= $7) OR (NOT $8 AND t.lastpost < $7))
                AND ($9 = 0 OR t.replies >= $9) AND ($11 = 0 OR t.prefix = $11)
@@ -314,7 +325,9 @@ pub async fn run_search(ctx: &Ctx, p: &SearchParams) -> AppResult<Response> {
             .await
             .map_err(|_| AppError::user("Search is temporarily unavailable."))?;
         let mut tx = ctx.app.db.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
+        // Optional filters and skewed keywords need a plan for these bind values even
+        // after SQLx has reused the prepared statement enough to consider a generic plan.
+        sqlx::query("SELECT set_config('statement_timeout', '5s', true), set_config('plan_cache_mode', 'force_custom_plan', true)")
             .execute(&mut *tx)
             .await?;
         let res: Result<Vec<i32>, sqlx::Error> = if threads_mode {
